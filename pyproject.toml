@@ -1,0 +1,18 @@
+[project]
+name = "aiagent-from-scratch"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=2.19.0",
+    "fastmcp>=4.2.8",
+    "litellm>=1.113.0",
+    "mcp>=2.3.0",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+    "tavily-python>=0.8.5",
+]
+
+[dependency-groups]
+dev = [
+    "ipykernel>=6.29",
+]

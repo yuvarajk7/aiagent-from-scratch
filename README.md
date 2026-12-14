@@ -10,6 +10,6 @@ Sync the project dependencies and create the local environment:
 uv sync
 ```
 
-Open [notebooks/getting_started.ipynb](notebooks/getting_started.ipynb) in VS Code and select the project's `.venv` Python interpreter as its kernel.
+Open [notebooks/tools.ipynb](notebooks/tools.ipynb) in VS Code and select the project's `.venv` Python interpreter as its kernel.
 
 Add packages with `uv add <package>` or development tools with `uv add --dev <package>`.

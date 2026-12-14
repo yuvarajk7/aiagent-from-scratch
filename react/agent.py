@@ -4,87 +4,96 @@ from __future__ import annotations
 
 import json
 import logging
+import inspect
+
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Type
 
 from pydantic import BaseModel
 
 from react.llm import LlmClient, LlmRequest, LlmResponse
+from react.llm_types import Event, Message, ToolCall, ToolResult
 from react.tools.base import BaseTool, FunctionTool, tool
 from react.tools.helpers import format_tool_definition
-from react.context import (
-    AgentResult,
-    ExecutionContext,
-    PendingToolCall,
-    ToolConfirmation,
-)
-from react.llm_types import (
-    Event,
-    Message,
-    ToolCall,
-    ToolResult,
-)
+from react.context import AgentResult, ExecutionContext
+#     PendingToolCall,
+#     ToolConfirmation,
+# )
+
 
 logger = logging.getLogger(__name__)
 
 
 class Agent:
+    """Tool-calling agent with ReAct loop and callbacks."""
 
     def __init__(
         self,
         model: LlmClient,
-        tools: List[BaseTool] = None,
+        tools: List[BaseTool] | None = None,
         instructions: str = "",
         max_steps: int = 10,
         name: str = "agent",
+        description: str = "",
         output_type: Optional[Type[BaseModel]] = None,
+        # NEW: CH05 callbacks
+        before_tool_callbacks: list[Callable] | None = None,
+        after_tool_callbacks: list[Callable] | None = None,
     ):
         self.model = model
         self.instructions = instructions
         self.max_steps = max_steps
         self.name = name
+        self.description = description
         self.output_type = output_type
-        self.output_tool_name = None
+        self.output_tool_name: str | None = None
+        self.before_tool_callbacks = before_tool_callbacks or []
+        self.after_tool_callbacks = after_tool_callbacks or []
         self.tools = self._setup_tools(tools or [])
+
+    # ------------------------------------------------------------------ #
+    # Core loop
+    # ------------------------------------------------------------------ #
 
     async def run(
         self,
-        user_input: str,
-        context: ExecutionContext = None
+        user_input: str | None = None,
+        context: ExecutionContext | None = None,
+        verbose: bool = False,
     ) -> AgentResult:
-        # Create or reuse context
+        """Execute the agent."""
         if context is None:
             context = ExecutionContext()
 
-        # Add user input as the first event
-        user_event = Event(
-            execution_id=context.execution_id,
-            author="user",
-            content=[Message(role="user", content=user_input)]
-        )
-        context.add_event(user_event)
+        if user_input:
+            user_event = Event(
+                execution_id=context.execution_id,
+                author="user",
+                content=[Message(role="user", content=user_input)],
+            )
+            context.add_event(user_event)
 
-        # Execute steps until completion or max steps reached
         while not context.final_result and context.current_step < self.max_steps:
-            await self.step(context)
+            await self.step(context, verbose=verbose)
 
-            # Check if the last event is a final response
-            last_event = context.events[-1]
-            if self._is_final_response(last_event):
-                context.final_result = self._extract_final_result(last_event)
+            if context.events:
+                last_event = context.events[-1]
+                if self._is_final_response(last_event):
+                    context.final_result = self._extract_final_result(last_event)
 
         return AgentResult(output=context.final_result, context=context)
 
-
-    async def step(self, context: ExecutionContext):
-        # Prepare what to send to the LLM
-        llm_request = await self._prepare_llm_request(context)
-
-        # Get LLM's decision
+    async def step(
+        self,
+        context: ExecutionContext,
+        verbose: bool = False,
+    ) -> None:
+        """Perform one think-act cycle."""
+        llm_request = self._prepare_llm_request(context)
         llm_response = await self.think(llm_request)
-        if llm_response.error_message:
-            raise RuntimeError(f"LLM request failed: {llm_response.error_message}")
 
-        # Record LLM response as an event
+        if verbose:
+            self._log_response(llm_response)
+
         response_event = Event(
             execution_id=context.execution_id,
             author=self.name,
@@ -92,30 +101,23 @@ class Agent:
         )
         context.add_event(response_event)
 
-        # Execute tools if the LLM requested any
         tool_calls = [c for c in llm_response.content if isinstance(c, ToolCall)]
         if tool_calls:
-            tool_results = await self.act(context, tool_calls)
-            tool_event = Event(
-                execution_id=context.execution_id,
-                author=self.name,
-                content=tool_results,
-            )
-            context.add_event(tool_event)
+            await self.act(context, tool_calls)
 
         context.increment_step()
 
-
     async def think(self, llm_request: LlmRequest) -> LlmResponse:
+        """Call the LLM to decide the next action."""
         return await self.model.generate(llm_request)
-
 
     async def act(
         self,
         context: ExecutionContext,
-        tool_calls: List[ToolCall]
-    ) -> List[ToolResult]:
-        tools_dict = {tool.name: tool for tool in self.tools}
+        tool_calls: List[ToolCall],
+    ) -> None:
+        """Execute the tools requested by the LLM, with callback support."""
+        tools_dict = {t.name: t for t in self.tools}
         results = []
 
         for tool_call in tool_calls:
@@ -128,83 +130,88 @@ class Agent:
                 ))
                 continue
 
-            tool = tools_dict[tool_call.name]
+            tool_obj = tools_dict[tool_call.name]
+
+            # NEW: before_tool callbacks
+            skip = False
+            for cb in self.before_tool_callbacks:
+                cb_result = cb(context, tool_call)
+                if hasattr(cb_result, "__await__"):
+                    cb_result = await cb_result
+                if cb_result is not None:
+                    results.append(ToolResult(
+                        tool_call_id=tool_call.tool_call_id,
+                        name=tool_call.name,
+                        status="success",
+                        content=[cb_result],
+                    ))
+                    skip = True
+                    break
+
+            if skip:
+                continue
 
             try:
-                output = await tool(context, **tool_call.arguments)
-                results.append(ToolResult(
+                output = await tool_obj(context, **tool_call.arguments)
+                tool_result = ToolResult(
                     tool_call_id=tool_call.tool_call_id,
                     name=tool_call.name,
                     status="success",
                     content=[output],
-                ))
+                )
             except Exception as e:
-                results.append(ToolResult(
+                tool_result = ToolResult(
                     tool_call_id=tool_call.tool_call_id,
                     name=tool_call.name,
                     status="error",
                     content=[str(e)],
-                ))
+                )
 
-        return results
+            # NEW: after_tool callbacks
+            for cb in self.after_tool_callbacks:
+                cb_result = cb(context, tool_result)
+                if hasattr(cb_result, "__await__"):
+                    cb_result = await cb_result
+                if cb_result is not None:
+                    tool_result = cb_result
 
+            results.append(tool_result)
+
+        if results:
+            tool_event = Event(
+                execution_id=context.execution_id,
+                author=self.name,
+                content=results,
+            )
+            context.add_event(tool_event)
 
     # ------------------------------------------------------------------ #
     # Internal methods
     # ------------------------------------------------------------------ #
 
-    async def _prepare_llm_request(self, context: ExecutionContext) -> LlmRequest:
+    def _prepare_llm_request(self, context: ExecutionContext) -> LlmRequest:
         """Build an LlmRequest from the current context."""
-        # Flatten events into content items
         flat_contents = []
         for event in context.events:
             flat_contents.extend(event.content)
 
-        # Build instructions
         instructions = []
         if self.instructions:
             instructions.append(self.instructions)
 
-        # Add sandbox tools prompt (CH08)
-        # sandbox_prompt = self._get_sandbox_tools_prompt()
-        # if sandbox_prompt:
-        #     instructions.append(sandbox_prompt)
-
-        # Add skills prompt if available (CH08)
-        # if self.skills_path:
-        #     try:
-        #         from scratch_agents.skills import discover_skills, generate_skills_prompt
-        #         skills = discover_skills(self.skills_path)
-        #         skills_prompt = generate_skills_prompt(skills)
-        #         if skills_prompt:
-        #             instructions.append(skills_prompt)
-        #     except Exception:
-        #         pass
-
-        # Filter tools that should be exposed to the LLM (Listing 6.38)
-        llm_tools = [t for t in self.tools if t.tool_definition is not None]
-
-        # Determine tool choice strategy
         if self.output_tool_name:
             tool_choice = "required"
-        elif llm_tools:
+        elif self.tools:
             tool_choice = "auto"
         else:
             tool_choice = None
 
-        request = LlmRequest(
-            model_id=self.model.model,
+        return LlmRequest(
             instructions=instructions,
             contents=flat_contents,
-            tools=llm_tools,
+            tools=self.tools,
             tool_choice=tool_choice,
         )
-
-        # Let tools modify the request (Listing 6.38)
-        for tool_obj in self.tools:
-            await tool_obj.process_llm_request(context, request)
-
-        return request
 
     def _is_final_response(self, event: Event) -> bool:
         """Check if this event contains a final response."""
@@ -241,12 +248,8 @@ class Agent:
 
     def _setup_tools(self, tools: List[BaseTool]) -> List[BaseTool]:
         """Prepare the tools list, including dynamic tools."""
-        tools = [
-            t if isinstance(t, BaseTool) else FunctionTool(t)
-            for t in tools
-        ]
+        tools = list(tools)
 
-        # Add structured output tool (CH04)
         if self.output_type is not None:
             output_schema = self.output_type.model_json_schema()
             output_schema.pop("title", None)
@@ -278,198 +281,7 @@ class Agent:
             tools.append(final_answer_tool)
             self.output_tool_name = "final_answer"
 
-        # Collect sandbox-executable tools (CH08)
-        invalid_sandbox_tools = []
-        for t in tools:
-            if not isinstance(t, FunctionTool) or not getattr(
-                t, "sandbox_executable", False
-            ):
-                continue
-            if self.code_execution != "e2b":
-                invalid_sandbox_tools.append(t.name)
-                continue
-            self._sandbox_tools.append(t)
-
-        if invalid_sandbox_tools:
-            raise ValueError(
-                f"Tools {invalid_sandbox_tools} are marked as sandbox_executable "
-                "but code_execution is not enabled."
-            )
-
-        # Add code execution tool (CH08)
-        # if self.code_execution == "e2b":
-        #     from scratch_agents.tools.code_execution import execute_python
-        #     tools.append(execute_python)
-
-        # Add transfer tool (CH09)
-        # if self.sub_agents:
-        #     from scratch_agents.transfer import create_transfer_tool
-        #     transfer_tool = create_transfer_tool(self.sub_agents)
-        #     tools.append(transfer_tool)
-
-        # Add memory tool if memory_manager is available (CH06)
-        # if self.memory_manager:
-        #     from scratch_agents.tools.memory_tool import MemoryTool
-        #     tools.append(MemoryTool())
-
         return tools
-
-    # async def _setup_code_env(self, context: ExecutionContext):
-    #     """Set up E2B sandbox environment (CH08)."""
-    #     try:
-    #         from e2b_code_interpreter import Sandbox
-    #         sandbox = Sandbox.create(timeout=300)
-    #         context.code_env = sandbox
-
-    #         # Upload sandbox-executable tools
-    #         self._register_sandbox_tools(sandbox)
-
-    #         # Upload skills if available
-    #         if self.skills_path:
-    #             from scratch_agents.skills import discover_skills
-    #             skills = discover_skills(self.skills_path)
-    #             for skill_info in skills:
-    #                 for path in skill_info.path.rglob("*"):
-    #                     if path.is_file():
-    #                         relative = path.relative_to(skill_info.path).as_posix()
-    #                         sandbox.files.write(
-    #                             f"/home/user/skills/{skill_info.name}/{relative}",
-    #                             path.read_bytes(),
-    #                         )
-    #     except Exception as e:
-    #         if context.code_env is not None:
-    #             sandbox = context.code_env
-    #             context.code_env = None
-    #             sandbox.kill()
-    #         raise RuntimeError("Failed to set up code execution environment") from e
-
-    def _register_sandbox_tools(self, sandbox) -> None:
-        """Register sandbox-executable tools by running their source in the sandbox (CH08)."""
-        tool_sources = []
-        for t in self._sandbox_tools:
-            source = t.get_source_code()
-            tool_sources.append(source)
-        combined_source = "\n\n".join(tool_sources)
-        result = sandbox.run_code(combined_source)
-        if result.error:
-            raise RuntimeError(f"Failed to register sandbox tools: {result.error}")
-
-    def _get_sandbox_tools_prompt(self) -> str:
-        """Generate prompt describing sandbox-executable tools (CH08)."""
-        if not self._sandbox_tools:
-            return ""
-        tool_definitions = [t.tool_definition for t in self._sandbox_tools]
-        tools_json = json.dumps(tool_definitions, indent=2, ensure_ascii=False)
-        return (
-            "\n\n## Sandbox-Executable Tools\n"
-            "The following functions are pre-registered in the sandbox "
-            "and can be called directly in your Python code:\n"
-            f"{tools_json}"
-        )
-
-    # CH09 multi-agent helpers
-    def _get_transfer_targets(self) -> list["Agent"]:
-        """List of targets the current agent can transfer to (Listing 9.12)."""
-        targets: list["Agent"] = []
-
-        # 1. Children
-        targets.extend(self.sub_agents)
-
-        # 2. Parent and siblings
-        if self.parent:
-            targets.append(self.parent)
-
-            # 3. Siblings (optional)
-            if not self.disallow_transfer_to_peers:
-                for sibling in self.parent.sub_agents:
-                    if sibling.name != self.name:
-                        targets.append(sibling)
-        return targets
-
-    def _find_agent(self, name: str) -> "Agent" | None:
-        """Search by name across the entire agent tree (Listing 9.13)."""
-        root = self
-        while root.parent:
-            root = root.parent
-        return root._find_in_subtree(name)
-
-    def _find_in_subtree(self, name: str) -> "Agent" | None:
-        """Search in current agent and subtree (Listing 9.13)."""
-        if self.name == name:
-            return self
-        for sub in self.sub_agents:
-            if found := sub._find_in_subtree(name):
-                return found
-        return None
-
-    def _validate_and_set_sub_agents(self) -> None:
-        """Validate name/parent duplicates in sub_agents and set parent (Listing 9.11)."""
-        seen_names = set()
-        for sub in self.sub_agents:
-            if sub.name in seen_names:
-                raise ValueError(f"Duplicate sub-agent name: '{sub.name}'")
-            seen_names.add(sub.name)
-
-            if sub.parent is not None:
-                raise ValueError(
-                    f"Agent '{sub.name}' already has parent '{sub.parent.name}'"
-                )
-            sub.parent = self
-
-    async def _process_confirmations(
-        self,
-        context: ExecutionContext,
-        confirmations: list[ToolConfirmation],
-    ):
-        """Process tool confirmations from human-in-the-loop (CH06)."""
-        raw_pending = context.state.pop("pending_tool_calls", [])
-        pending = [PendingToolCall.model_validate(d) for d in raw_pending]
-
-        tools_dict = {t.name: t for t in self.tools}
-        results = []
-
-        for pending_call in pending:
-            tc = pending_call.tool_call
-            # Find matching confirmation
-            confirmation = next(
-                (c for c in confirmations if c.tool_call_id == tc.tool_call_id),
-                None,
-            )
-
-            if confirmation and confirmation.approved:
-                args = confirmation.modified_arguments or tc.arguments
-                tool_obj = tools_dict.get(tc.name)
-                if tool_obj:
-                    try:
-                        output = await tool_obj(context, **args)
-                        results.append(ToolResult(
-                            tool_call_id=tc.tool_call_id,
-                            name=tc.name,
-                            status="success",
-                            content=[output],
-                        ))
-                    except Exception as e:
-                        results.append(ToolResult(
-                            tool_call_id=tc.tool_call_id,
-                            name=tc.name,
-                            status="error",
-                            content=[str(e)],
-                        ))
-            else:
-                results.append(ToolResult(
-                    tool_call_id=tc.tool_call_id,
-                    name=tc.name,
-                    status="error",
-                    content=["User denied the tool execution."],
-                ))
-
-        if results:
-            tool_event = Event(
-                execution_id=context.execution_id,
-                author=self.name,
-                content=results,
-            )
-            context.add_event(tool_event)
 
     def _log_response(self, response: LlmResponse):
         """Log LLM response for verbose mode."""

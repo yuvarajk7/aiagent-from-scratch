@@ -167,6 +167,9 @@ class Agent:
         else:
             llm_response = await self.think(llm_request)
 
+        if llm_response.error_message:
+            raise RuntimeError(f"LLM request failed: {llm_response.error_message}")
+
         if verbose:
             self._log_response(llm_response)
 

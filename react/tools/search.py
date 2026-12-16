@@ -1,7 +1,8 @@
 from tavily import TavilyClient
 import os
+from react.tools.base import tool
 
-
+@tool
 def search_web(
     query: str,
     max_results: int = 5,
@@ -30,3 +31,9 @@ def search_web(
         return response.get("results", [])
     except Exception as e:
         return f"Search error: {str(e)}"
+
+
+@tool
+def get_wikipedia_page(title: str) -> str:
+    """Get a Wikipedia page by title."""
+    raise RuntimeError("Wikipedia service is temporarily unavailable")

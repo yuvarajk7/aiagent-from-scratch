@@ -12,6 +12,7 @@ Changes from CH05:
 from __future__ import annotations
 
 import logging
+import json
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Type
 
 from pydantic import BaseModel
@@ -53,6 +54,10 @@ class Agent:
         session_manager: Optional["BaseSessionManager"] = None,
         memory_manager: Optional["TaskMemoryManager"] = None,
         before_llm_callbacks: list[Callable] | None = None,
+        # CH 08
+        code_execution: Optional[str] = None,   
+        skills_path: str | None = None,
+
     ):
         self.model = model
         self.instructions = instructions
@@ -66,6 +71,9 @@ class Agent:
         self.before_llm_callbacks = before_llm_callbacks or []
         self.session_manager = session_manager
         self.memory_manager = memory_manager
+        self.code_execution = code_execution
+        self.skills_path = skills_path
+        self._sandbox_tools: List[FunctionTool] = []
         self.tools = self._setup_tools(tools or [])
 
     # ------------------------------------------------------------------ #
@@ -82,31 +90,31 @@ class Agent:
     ) -> AgentResult:
         """Execute the agent."""
 
-        # NEW: Load or create session
+        # Load or create session
         session = None
         if session_id and self.session_manager:
             session = await self.session_manager.get_or_create(session_id)
 
+        # Create or reuse context
         if context is None:
             context = ExecutionContext(
                 session=session,
                 session_manager=self.session_manager,
+                memory_manager=self.memory_manager,
             )
             # Restore previous events from session
             if session:
                 context.events = list(session.events)
                 context.state = dict(session.state)
-
-        if context.memory_manager is None:
+        elif context.memory_manager is None:
             context.memory_manager = self.memory_manager
 
-        # NEW: Handle tool confirmations (human-in-the-loop resume)
+        # Handle tool confirmations (human-in-the-loop resume)
         if tool_confirmations:
             await self._process_confirmations(context, tool_confirmations)
 
+        # Add user input as the first event
         if user_input:
-            context.final_result = None
-            context.current_step = 0
             user_event = Event(
                 execution_id=context.execution_id,
                 author="user",
@@ -114,36 +122,57 @@ class Agent:
             )
             context.add_event(user_event)
 
-        while not context.final_result and context.current_step < self.max_steps:
-            result = await self.step(context, verbose=verbose)
+        # Set up code execution environment if needed
+        if self.code_execution == "e2b" and context.code_env is None:
+            await self._setup_code_env(context)
 
-            # NEW: Check for pending tool calls (human-in-the-loop)
-            if result and result.status == "pending_confirmation":
-                if session and self.session_manager:
-                    session.events = list(context.events)
-                    session.state = dict(context.state)
-                    await self.session_manager.save(session)
-                return result
+        try:
+            # Execute steps until completion or max steps reached
+            while not context.final_result and context.current_step < self.max_steps:
+                result = await self.step(context, verbose=verbose)
 
-            if context.events:
-                last_event = context.events[-1]
-                if self._is_final_response(last_event):
-                    context.final_result = self._extract_final_result(last_event)
+                # Check for pending tool calls (human-in-the-loop)
+                if result and result.status == "pending_confirmation":
+                    if session and self.session_manager:
+                        session.events = list(context.events)
+                        session.state = dict(context.state)
+                        await self.session_manager.save(session)
+                    return result
 
-        # NEW: Save memory
-        if self.memory_manager:
-            try:
-                await self.memory_manager.save(context)
-            except Exception as e:
-                logger.warning(f"Failed to save memory: {e}")
+                # Check if the last event is a final response
+                if context.events:
+                    last_event = context.events[-1]
+                    if self._is_final_response(last_event):
+                        context.final_result = self._extract_final_result(last_event)
 
-        # NEW: Save session
-        if session and self.session_manager:
-            session.events = list(context.events)
-            session.state = dict(context.state)
-            await self.session_manager.save(session)
+                # Check for agent transfer
+                if context.transfer_to:
+                    target_name = context.transfer_to
+                    context.transfer_to = None
+                    target = self._find_agent(target_name)
+                    if target:
+                        return await target.run(context=context, verbose=verbose)
 
-        return AgentResult(output=context.final_result, context=context)
+            # Save memory if manager is available
+            if self.memory_manager:
+                try:
+                    await self.memory_manager.save(context)
+                except Exception as e:
+                    logger.warning(f"Failed to save memory: {e}")
+
+            # Save session (sync events back)
+            if session and self.session_manager:
+                session.events = list(context.events)
+                session.state = dict(context.state)
+                await self.session_manager.save(session)
+
+            return AgentResult(output=context.final_result, context=context)
+        finally:
+            if context.code_env is not None:
+                sandbox = context.code_env
+                context.code_env = None
+                sandbox.kill()
+
 
     async def step(
         self,
@@ -182,7 +211,7 @@ class Agent:
 
         tool_calls = [c for c in llm_response.content if isinstance(c, ToolCall)]
         if tool_calls:
-            result = await self.act(context, tool_calls)
+            result = await self.act(context, tool_calls, verbose=verbose)
             if result and result.status == "pending_confirmation":
                 return result
 
@@ -197,6 +226,7 @@ class Agent:
         self,
         context: ExecutionContext,
         tool_calls: List[ToolCall],
+        verbose: bool = False,
     ) -> AgentResult | None:
         """Execute the tools requested by the LLM."""
         tools_dict = {t.name: t for t in self.tools}
@@ -212,6 +242,11 @@ class Agent:
                     content=[f"Tool '{tool_call.name}' not found"],
                 ))
                 continue
+
+            if verbose and tool_call.name == "execute_python":
+                code = tool_call.arguments.get("code")
+                if isinstance(code, str):
+                    print(f"\n[{self.name}] LLM-generated Python code:\n{code}")
 
             tool_obj = tools_dict[tool_call.name]
 
@@ -312,10 +347,25 @@ class Agent:
         if self.instructions:
             instructions.append(self.instructions)
 
-        llm_tools = [tool for tool in self.tools if tool.tool_definition is not None]
+        # NEW: Add sandbox tools prompt
+        sandbox_prompt = self._get_sandbox_tools_prompt()
+        if sandbox_prompt:
+            instructions.append(sandbox_prompt)
+
+        # NEW: Add skills prompt
+        if self.skills_path:
+            try:
+                from react.skills import discover_skills, generate_skills_prompt
+                skills = discover_skills(self.skills_path)
+                skills_prompt = generate_skills_prompt(skills)
+                if skills_prompt:
+                    instructions.append(skills_prompt)
+            except Exception:
+                pass
+
         if self.output_tool_name:
             tool_choice = "required"
-        elif llm_tools:
+        elif self.tools:
             tool_choice = "auto"
         else:
             tool_choice = None
@@ -323,9 +373,10 @@ class Agent:
         return LlmRequest(
             instructions=instructions,
             contents=flat_contents,
-            tools=llm_tools,
+            tools=self.tools,
             tool_choice=tool_choice,
         )
+
 
     def _is_final_response(self, event: Event) -> bool:
         """Check if this event contains a final response."""
@@ -363,6 +414,13 @@ class Agent:
     def _setup_tools(self, tools: List[BaseTool]) -> List[BaseTool]:
         """Prepare the tools list, including dynamic tools."""
         tools = list(tools)
+
+        if self.code_execution == "e2b" and not any(
+            tool.name == "execute_python" for tool in tools
+        ):
+            from react.tools.code_execution import execute_python
+
+            tools.append(execute_python)
 
         if self.output_type is not None:
             output_schema = self.output_type.model_json_schema()
@@ -402,6 +460,62 @@ class Agent:
                 tools.append(MemoryTool())
 
         return tools
+
+    async def _setup_code_env(self, context: ExecutionContext):
+        """Set up E2B sandbox environment (CH08)."""
+        try:
+            from e2b_code_interpreter import Sandbox
+            sandbox = Sandbox.create(timeout=300)
+            context.code_env = sandbox
+
+            # Upload sandbox-executable tools
+            if self._sandbox_tools:
+                self._register_sandbox_tools(sandbox)
+
+            # Upload skills if available
+            if self.skills_path:
+                from react.skills import discover_skills
+                skills = discover_skills(self.skills_path)
+                for skill_info in skills:
+                    for path in skill_info.path.rglob("*"):
+                        if path.is_file():
+                            relative = path.relative_to(skill_info.path).as_posix()
+                            sandbox.files.write(
+                                f"/home/user/skills/{skill_info.name}/{relative}",
+                                path.read_bytes(),
+                            )
+        except Exception as e:
+            if context.code_env is not None:
+                sandbox = context.code_env
+                context.code_env = None
+                sandbox.kill()
+            raise RuntimeError("Failed to set up code execution environment") from e
+
+
+    def _register_sandbox_tools(self, sandbox) -> None:
+        """Register sandbox-executable tools by running their source in the sandbox (CH08)."""
+        tool_sources = []
+        for t in self._sandbox_tools:
+            source = t.get_source_code()
+            tool_sources.append(source)
+        combined_source = "\n\n".join(tool_sources)
+        result = sandbox.run_code(combined_source)
+        if result.error:
+            raise RuntimeError(f"Failed to register sandbox tools: {result.error}")
+
+
+    def _get_sandbox_tools_prompt(self) -> str:
+        """Generate prompt describing sandbox-executable tools (CH08)."""
+        if not self._sandbox_tools:
+            return ""
+        tool_definitions = [t.tool_definition for t in self._sandbox_tools]
+        tools_json = json.dumps(tool_definitions, indent=2, ensure_ascii=False)
+        return (
+            "\n\n## Sandbox-Executable Tools\n"
+            "The following functions are pre-registered in the sandbox "
+            "and can be called directly in your Python code:\n"
+            f"{tools_json}"
+        )
 
     # NEW: CH06
     async def _process_confirmations(

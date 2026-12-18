@@ -3,3 +3,8 @@
 __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
+
+# Downloaded datasets and generated notebook workspaces
+gaia_cache/
+notebooks/*_workspace/
+.DS_Store

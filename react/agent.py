@@ -115,6 +115,9 @@ class Agent:
 
         # Add user input as the first event
         if user_input:
+            # New turn on a reused context: clear the previous answer and step count
+            context.final_result = None
+            context.current_step = 0
             user_event = Event(
                 execution_id=context.execution_id,
                 author="user",
